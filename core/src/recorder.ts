@@ -111,6 +111,7 @@ export class PiRecorder {
   private readonly stores = new Map<string, TreeStore>()
   /** The places this process was shown, so a run can be forked or closed by its id. */
   private readonly places = new Map<string, Place>()
+  private readonly roots = new Map<string, string>()
   readonly ledger: Ledger
   readonly local: Place
   private readonly keepDiffs: boolean
@@ -133,7 +134,13 @@ export class PiRecorder {
 
   private async rootOf(where: Where): Promise<{ place: Place; root: string; key: string }> {
     const place = where.place ?? this.local
-    const root = (await place.git(['rev-parse', '--show-toplevel'], { cwd: where.workspace })).stdout.trim()
+    // A checkout's top does not move: asked once for each folder, not at every tool call.
+    const asked = `${place.id}\0${where.workspace}`
+    let root = this.roots.get(asked)
+    if (!root) {
+      root = (await place.git(['rev-parse', '--show-toplevel'], { cwd: where.workspace })).stdout.trim()
+      this.roots.set(asked, root)
+    }
     return { place, root, key: `${place.id}\0${root}` }
   }
 
@@ -287,7 +294,7 @@ export class PiRecorder {
       })
       const [changes, diff] = await Promise.all([
         trees.changes(before.tree, tree.tree),
-        trees.diff(before.tree, tree.tree),
+        this.keepDiffs ? trees.diff(before.tree, tree.tree) : '',
       ])
 
       const eventId = newId('evt')

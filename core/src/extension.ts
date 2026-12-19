@@ -48,6 +48,12 @@ export interface GhostFrameExtensionOptions {
   place?: (api: HookApi, context: HookContext) => Place | undefined | Promise<Place | undefined>
   /** The name the timeline shows for a conversation's agent. Default: the conversation's id. */
   agent?: (api: HookApi, context: HookContext) => string | undefined | Promise<string | undefined>
+  /**
+   * Which tool calls are recorded. Default: every call the model made, and
+   * none a running tool made through `executeTool()` (`call.parent`), whose
+   * changes are its parent's.
+   */
+  records?: (call: { name: string; nested: boolean }) => boolean
   /** Told when recording failed. Default: nothing; the agent is never disturbed. */
   onError?: (error: Error, where: 'beforeTool' | 'afterTool' | 'afterTools') => void
 }
@@ -97,6 +103,8 @@ export function createGhostFrameExtension(options: GhostFrameExtensionOptions) {
     const place = options.place ? await options.place(api, context) : undefined
     return { workspace, ...(place ? { place } : {}) }
   }
+  const records = (call: { name: string; parent?: unknown }): boolean =>
+    options.records ? options.records({ name: call.name, nested: Boolean(call.parent) }) : !call.parent
   const agentOf = async (api: HookApi, context: HookContext): Promise<string> =>
     (options.agent ? await options.agent(api, context) : undefined) || String(api.conversationId)
 
@@ -118,6 +126,7 @@ export function createGhostFrameExtension(options: GhostFrameExtensionOptions) {
       hook(ToolTask, {
         beforeTool: async (call, api, context) => {
           await quietly('beforeTool', async () => {
+            if (!records(call)) return
             const where = await whereOf(api, context)
             if (!where) return
             await recorder.toolStarted({ ...where, agent: await agentOf(api, context), callId: call.id })
@@ -126,6 +135,7 @@ export function createGhostFrameExtension(options: GhostFrameExtensionOptions) {
         },
         afterTool: async (call, result, api, context) => {
           await quietly('afterTool', async () => {
+            if (!records(call)) return
             const where = await whereOf(api, context)
             if (!where) return
             const described = describe(call.arguments)
