@@ -10,5 +10,5 @@
     "declaration": true,
     "sourceMap": true
   },
-  "include": ["server/**/*.ts", "shared/**/*.ts"]
+  "include": ["server/**/*.ts", "shared/**/*.ts", "core/src/**/*.ts"]
 }

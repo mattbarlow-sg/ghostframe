@@ -3,6 +3,7 @@ import fsSync from 'node:fs'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { MAX_UNTRACKED_FILE_BYTES, refProblem, TreeStore } from '../server/tree/index.js'
+import { localPlace } from '../server/tree/place.js'
 import { cleanup, git, makeTempDir, makeTempRepo } from './helpers/tmpRepo.js'
 
 let repo: string
@@ -12,7 +13,7 @@ let store: TreeStore
 beforeAll(async () => {
   repo = await makeTempRepo('tree')
   home = await makeTempDir('tree-store')
-  store = new TreeStore(path.join(home, 'trees.git'))
+  store = new TreeStore(path.join(home, 'trees.git'), localPlace)
 })
 
 afterAll(async () => {

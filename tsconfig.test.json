@@ -5,5 +5,5 @@
     "noEmit": true,
     "noUnusedLocals": false
   },
-  "include": ["tests/**/*.ts", "server/**/*.ts", "shared/**/*.ts"]
+  "include": ["tests/**/*.ts", "server/**/*.ts", "shared/**/*.ts", "core/src/**/*.ts"]
 }

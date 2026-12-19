@@ -146,6 +146,13 @@ const right = await forkConversationAt(conversation, { runId, checkpointId }, co
 // left.workspacePath, right.workspacePath (under ~/.ghostframe/workspaces by default).
 ```
 
+### Only the internals
+
+A host that shows the history in its own app and keeps the records in its own
+storage takes `ghostframe-core` (`core/`, see its README): the tree store, the
+places and the recorder, with no page, no daemon and no dependencies. The daemon
+here is the same core with a ledger of JSON files.
+
 ### A checkout in a container
 
 When an agent's checkout is in a container, git has to run there. Give the

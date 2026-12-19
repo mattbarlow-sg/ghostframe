@@ -9,5 +9,5 @@
     "noUnusedParameters": false,
     "allowJs": true
   },
-  "include": ["server/**/*", "src/**/*", "shared/**/*", "tests/**/*", "*.ts", "*.js"]
+  "include": ["server/**/*", "src/**/*", "shared/**/*", "core/src/**/*", "tests/**/*", "*.ts", "*.js"]
 }

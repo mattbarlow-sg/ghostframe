@@ -1,232 +1,31 @@
 /**
- * GhostFrame for Pi Durable: an extension that records every tool call and
- * every round of an agent into GhostFrame, and a helper that forks a
- * conversation together with its files.
- *
- * It uses only what Pi Durable gives an extension (`defineExtension`, `hook`,
- * the hook's `api`) and a conversation's own `fork()`. Nothing of Pi Durable
- * is patched, wrapped or reached into.
- *
- *   registry.install(createGhostFrameExtension())
- *
- * A hook here never fails a call: when recording goes wrong the agent goes
- * on, and `onError` is told.
+ * The Pi Durable extension as the daemon's package gives it: the core's,
+ * recording into the GhostFrame home unless another recorder is given.
  */
+import type { Conversation } from '@earendil-works/pi-durable'
 import {
-  AgentDoc,
-  defineExtension,
-  GenerationTask,
-  hook,
-  ToolTask,
-  type Conversation,
-  type ConversationCreateOptions,
-  type HookApi,
-} from '@earendil-works/pi-durable'
-import type { Checkpoint, ForkResult } from '../../shared/types.js'
-import { loadCheckpoint } from '../storage/index.js'
-import type { ExecutionEnv } from '@earendil-works/pi-durable/env'
-import { commandPlace, type Place } from '../tree/place.js'
-import { piRecorder, type PiRecorder, type Where } from './recorder.js'
+  createGhostFrameExtension as createCoreExtension,
+  forkConversationAt as forkCoreConversationAt,
+  type ConversationFork,
+  type GhostFrameExtensionOptions as CoreOptions,
+} from '../../core/src/extension.js'
+import { piRecorder } from './recorder.js'
 
-type HookContext = Parameters<HookApi['entries']>[3]
+export { envPlace, type ConversationFork } from '../../core/src/extension.js'
 
-export interface GhostFrameExtensionOptions {
-  /** The extension's name in the registry. Default `ghostframe`. */
-  name?: string
-  /** Default: the recorder of this process. */
-  recorder?: PiRecorder
-  /**
-   * The checkout a conversation works in. Default: the conversation's agent
-   * `cwd`. A conversation with no checkout is not recorded.
-   */
-  workspace?: (api: HookApi, context: HookContext) => string | undefined | Promise<string | undefined>
-  /**
-   * The place a conversation's checkout lives in, when it is not this
-   * machine: for a container, a `commandPlace` over the host's way to start a
-   * program there. Git then runs in that place and the tree store is kept
-   * there, beside the checkout. Default: this machine.
-   */
-  place?: (api: HookApi, context: HookContext) => Place | undefined | Promise<Place | undefined>
-  /** The name the timeline shows for a conversation's agent. Default: the conversation's id. */
-  agent?: (api: HookApi, context: HookContext) => string | undefined | Promise<string | undefined>
-  /** Told when recording failed. Default: nothing; the agent is never disturbed. */
-  onError?: (error: Error, where: 'beforeTool' | 'afterTool' | 'afterTools') => void
-}
-
-/**
- * A place over a Pi Durable execution environment: git runs through the
- * environment's own `exec`, with a list of arguments and no shell, so a
- * checkout in a container is recorded where it is. `id` names the place (one
- * id for one container); `store` and `workspaces` are paths in it.
- */
-export function envPlace(
-  env: ExecutionEnv,
-  context: Parameters<ExecutionEnv['exec']>[2],
-  options: { id: string; store: string; workspaces: string },
-): Place {
-  return commandPlace({
-    ...options,
-    exec: async (argv, run) => {
-      let stdout = ''
-      let stderr = ''
-      const result = await env.exec(
-        argv,
-        {
-          ...(run.cwd ? { cwd: run.cwd } : {}),
-          ...(run.env ? { env: run.env } : {}),
-          onOutput: (text, _context, info) => {
-            if (info.stream === 'stderr') stderr += text
-            else stdout += text
-          },
-        },
-        context,
-      )
-      if (!result.ok) return { stdout, stderr: stderr || String(result.error.message ?? result.error), exitCode: 1 }
-      return { stdout, stderr, exitCode: result.value.exitCode }
-    },
-  })
-}
+export type GhostFrameExtensionOptions = Omit<CoreOptions, 'recorder'> & Partial<Pick<CoreOptions, 'recorder'>>
 
 export function createGhostFrameExtension(options: GhostFrameExtensionOptions = {}) {
-  const recorder = options.recorder ?? piRecorder
-
-  const whereOf = async (api: HookApi, context: HookContext): Promise<Where | undefined> => {
-    const workspace = options.workspace
-      ? await options.workspace(api, context)
-      : (await api.snapshot(AgentDoc, api.conversationId, context))?.cwd
-    if (!workspace) return undefined
-    const place = options.place ? await options.place(api, context) : undefined
-    return { workspace, ...(place ? { place } : {}) }
-  }
-  const agentOf = async (api: HookApi, context: HookContext): Promise<string> =>
-    (options.agent ? await options.agent(api, context) : undefined) || String(api.conversationId)
-
-  const quietly = async (where: 'beforeTool' | 'afterTool' | 'afterTools', work: () => Promise<void>): Promise<void> => {
-    try {
-      await work()
-    } catch (error) {
-      try {
-        options.onError?.(error instanceof Error ? error : new Error(String(error)), where)
-      } catch {
-        // A reporter that throws must not reach the agent either.
-      }
-    }
-  }
-
-  return defineExtension({
-    name: options.name ?? 'ghostframe',
-    hooks: [
-      hook(ToolTask, {
-        beforeTool: async (call, api, context) => {
-          await quietly('beforeTool', async () => {
-            const where = await whereOf(api, context)
-            if (!where) return
-            await recorder.toolStarted({ ...where, agent: await agentOf(api, context), callId: call.id })
-          })
-          return undefined
-        },
-        afterTool: async (call, result, api, context) => {
-          await quietly('afterTool', async () => {
-            const where = await whereOf(api, context)
-            if (!where) return
-            const described = describe(call.arguments)
-            await recorder.toolDone({
-              ...where,
-              agent: await agentOf(api, context),
-              conversationId: String(api.conversationId),
-              callId: call.id,
-              toolName: call.name,
-              ...(described.summary ? { summary: described.summary } : {}),
-              ...(described.command ? { command: described.command } : {}),
-              ...(result.isError ? { isError: true } : {}),
-            })
-          })
-          return undefined
-        },
-      }),
-      hook(GenerationTask, {
-        afterTools: async (assistant, results, api, context) => {
-          await quietly('afterTools', async () => {
-            const where = await whereOf(api, context)
-            if (!where) return
-            await recorder.roundDone({
-              ...where,
-              agent: await agentOf(api, context),
-              conversationId: String(api.conversationId),
-              assistantEntryId: String(assistant),
-              resultEntryIds: results.map(String),
-            })
-          })
-          return undefined
-        },
-      }),
-    ],
-  })
+  return createCoreExtension({ ...options, recorder: options.recorder ?? piRecorder })
 }
 
-/** What a tool call was for, from the arguments the built-in tools take. */
-function describe(args: Record<string, unknown>): { summary?: string; command?: string } {
-  const text = (value: unknown) => (typeof value === 'string' && value ? value : undefined)
-  const command = text(args.command)
-  const summary = text(args.description) ?? command ?? text(args.path) ?? text(args.file_path)
-  return { ...(summary ? { summary } : {}), ...(command ? { command } : {}) }
-}
+type ForkOptions = Parameters<typeof forkCoreConversationAt>[3]
 
-export interface ConversationFork {
-  conversation: Conversation
-  /** The new, independent checkout, which is the fork's `cwd`. */
-  workspacePath: string
-  fork: ForkResult
-  checkpoint: Checkpoint
-}
-
-/**
- * Forks a conversation at a round checkpoint, with its files: writes the
- * checkpoint out as a new workspace, then forks the conversation at the
- * round's last result with that workspace as its `cwd`. Call it twice for
- * two descendants; each gets a workspace of its own, and the conversation
- * and checkout they came from are not touched.
- *
- * `agent` is Pi Durable's own change of a fork's agent, for example another
- * model: `{ model: { provider, modelId } }`.
- */
-export async function forkConversationAt(
+export function forkConversationAt(
   conversation: Conversation,
   point: { runId: string; checkpointId: string },
   context: Parameters<Conversation['fork']>[2],
-  options: {
-    dest?: string
-    title?: string
-    agent?: ConversationCreateOptions['agent']
-    recorder?: PiRecorder
-    /** The place the run was recorded in, when it is not this machine. */
-    place?: Place
-  } = {},
+  options: Omit<ForkOptions, 'recorder'> & Partial<Pick<ForkOptions, 'recorder'>> = {},
 ): Promise<ConversationFork> {
-  const checkpoint = await loadCheckpoint(point.runId, point.checkpointId)
-  if (!checkpoint) throw new Error(`There is no checkpoint ${point.checkpointId} in run ${point.runId}.`)
-  if (!checkpoint.conversation) {
-    throw new Error(
-      `Checkpoint ${point.checkpointId} closes a tool call, not a round, so no conversation entry goes with its files. Fork at the round checkpoint that follows it.`,
-    )
-  }
-  if (checkpoint.conversation.conversationId !== String(conversation.id)) {
-    throw new Error(
-      `Checkpoint ${point.checkpointId} belongs to conversation ${checkpoint.conversation.conversationId}, not ${String(conversation.id)}. Fork the conversation it was taken in.`,
-    )
-  }
-  const recorder = options.recorder ?? piRecorder
-  const fork = await recorder.fork(point.runId, point.checkpointId, {
-    ...(options.dest ? { dest: options.dest } : {}),
-    ...(options.title ? { title: options.title } : {}),
-    ...(options.place ? { place: options.place } : {}),
-  })
-  const workspacePath = fork.workspacePath!
-  const forked = await conversation.fork(
-    // Pi Durable's entry ids are numbers; a trace keeps them as text.
-    Number(checkpoint.conversation.forkEntryId) as unknown as Parameters<Conversation['fork']>[0],
-    { ownership: { kind: 'ownerless' }, agent: { ...options.agent, cwd: workspacePath } },
-    context,
-  )
-  return { conversation: forked, workspacePath, fork, checkpoint }
+  return forkCoreConversationAt(conversation, point, context, { ...options, recorder: options.recorder ?? piRecorder })
 }

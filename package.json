@@ -32,7 +32,9 @@
     "start": "node dist/server/index.js",
     "typecheck": "tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.web.json --noEmit",
     "lint": "eslint .",
-    "test": "vitest run"
+    "test": "vitest run",
+    "build:core": "tsc -p core/tsconfig.json",
+    "pack:core": "npm run build:core && cd core && npm pack"
   },
   "dependencies": {
     "@fastify/cors": "^10.0.1",

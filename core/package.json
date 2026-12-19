@@ -1,0 +1,33 @@
+{
+  "name": "ghostframe-core",
+  "version": "0.3.0",
+  "description": "GhostFrame's internals: tree checkpoints, places and the recorder of Pi Durable agents. No page, no daemon, no dependencies.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./pi-durable": {
+      "types": "./dist/pi-durable.d.ts",
+      "default": "./dist/pi-durable.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "peerDependencies": {
+    "@earendil-works/pi-durable": "1.10.0"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-durable": {
+      "optional": true
+    }
+  }
+}
