@@ -32,8 +32,12 @@ type HookContext = Parameters<HookApi['entries']>[3]
 export interface GhostFrameExtensionOptions {
   /** The extension's name in the registry. Default `ghostframe`. */
   name?: string
-  /** Where what is recorded goes. */
-  recorder: PiRecorder
+  /**
+   * Where what is recorded goes: one recorder, or the recorder of each
+   * conversation, for a host that keeps each of its sessions' records apart.
+   * A conversation given none is not recorded.
+   */
+  recorder: PiRecorder | ((api: HookApi, context: HookContext) => PiRecorder | undefined | Promise<PiRecorder | undefined>)
   /**
    * The checkout a conversation works in. Default: the conversation's agent
    * `cwd`. A conversation with no checkout is not recorded.
@@ -93,7 +97,8 @@ export function envPlace(
 }
 
 export function createGhostFrameExtension(options: GhostFrameExtensionOptions) {
-  const recorder = options.recorder
+  const recorderOf = async (api: HookApi, context: HookContext): Promise<PiRecorder | undefined> =>
+    typeof options.recorder === 'function' ? options.recorder(api, context) : options.recorder
 
   const whereOf = async (api: HookApi, context: HookContext): Promise<Where | undefined> => {
     const workspace = options.workspace
@@ -127,6 +132,8 @@ export function createGhostFrameExtension(options: GhostFrameExtensionOptions) {
         beforeTool: async (call, api, context) => {
           await quietly('beforeTool', async () => {
             if (!records(call)) return
+            const recorder = await recorderOf(api, context)
+            if (!recorder) return
             const where = await whereOf(api, context)
             if (!where) return
             await recorder.toolStarted({ ...where, agent: await agentOf(api, context), callId: call.id })
@@ -136,6 +143,8 @@ export function createGhostFrameExtension(options: GhostFrameExtensionOptions) {
         afterTool: async (call, result, api, context) => {
           await quietly('afterTool', async () => {
             if (!records(call)) return
+            const recorder = await recorderOf(api, context)
+            if (!recorder) return
             const where = await whereOf(api, context)
             if (!where) return
             const described = describe(call.arguments)
@@ -156,6 +165,8 @@ export function createGhostFrameExtension(options: GhostFrameExtensionOptions) {
       hook(GenerationTask, {
         afterTools: async (assistant, results, api, context) => {
           await quietly('afterTools', async () => {
+            const recorder = await recorderOf(api, context)
+            if (!recorder) return
             const where = await whereOf(api, context)
             if (!where) return
             await recorder.roundDone({

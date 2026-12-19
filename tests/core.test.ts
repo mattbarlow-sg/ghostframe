@@ -36,6 +36,11 @@ describe('the core with a ledger of the host', () => {
     // The diff is not kept with the event; it is read from the trees when asked for.
     expect(event!.diff).toBeUndefined()
     expect(await recorder.diff(event!.runId, event!.checkpointId!)).toContain('+changed by tests')
+    expect(await recorder.diff(event!.runId, event!.checkpointId!, undefined, 'src.txt')).toContain('+changed by tests')
+    expect(await recorder.diff(event!.runId, event!.checkpointId!, undefined, 'README.md')).toBe('')
+    // With no place of its own machine, a checkout given no place is refused.
+    const away = new PiRecorder({ ledger: memoryLedger() })
+    await expect(away.open(repo)).rejects.toThrow(/No place was given/)
 
     const round = await recorder.roundDone({ workspace: repo, agent: 'tests', conversationId: '5', assistantEntryId: '8', resultEntryIds: ['9'] })
     expect(ledger.runs.size).toBe(1)

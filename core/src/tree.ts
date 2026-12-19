@@ -152,18 +152,19 @@ export class TreeStore {
     return changes
   }
 
-  /** What changed between two trees, as a diff a person can read. */
-  async diff(from: string, to: string): Promise<string> {
+  /** What changed between two trees, as a diff a person can read: whole, or for one path. */
+  async diff(from: string, to: string, path?: string): Promise<string> {
     if (from === to) return ''
-    return (await this.store(['diff', '--no-color', '--no-ext-diff', '--no-renames', from, to])).stdout
+    const only = path === undefined ? [] : ['--', `:(literal,top)${path}`]
+    return (await this.store(['diff', '--no-color', '--no-ext-diff', '--no-renames', from, to, ...only])).stdout
   }
 
   /** What a checkpoint changed since the one before it; everything, for a first one. */
-  async diffOf(commit: string): Promise<string> {
+  async diffOf(commit: string, path?: string): Promise<string> {
     if (!(await this.has(commit))) return ''
     const parent = await this.store(['rev-parse', '--verify', '-q', `${commit}^^{tree}`], { allowFailure: true })
     const from = parent.exitCode === 0 ? parent.stdout.trim() : EMPTY_TREE
-    return this.diff(from, `${commit}^{tree}`)
+    return this.diff(from, `${commit}^{tree}`, path)
   }
 
   /** Whether the store still holds a checkpoint's commit. */

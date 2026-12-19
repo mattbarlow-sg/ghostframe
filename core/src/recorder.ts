@@ -37,8 +37,12 @@ export interface Ledger {
 
 export interface PiRecorderOptions {
   ledger: Ledger
-  /** This machine as a place: where its tree store and its forks' workspaces go. */
-  local: Place
+  /**
+   * This machine as a place: where its tree store and its forks' workspaces
+   * go. Left out by a host that records no checkout on its own machine: a
+   * checkout given with no place is then refused.
+   */
+  local?: Place
   /**
    * Whether an event keeps the text of its diff. Default true. A host that
    * keeps events somewhere small says false and reads a diff from the trees
@@ -113,14 +117,14 @@ export class PiRecorder {
   private readonly places = new Map<string, Place>()
   private readonly roots = new Map<string, string>()
   readonly ledger: Ledger
-  readonly local: Place
+  readonly local: Place | undefined
   private readonly keepDiffs: boolean
 
   constructor(options: PiRecorderOptions) {
     this.ledger = options.ledger
     this.local = options.local
     this.keepDiffs = options.keepDiffs ?? true
-    this.places.set(LOCAL, options.local)
+    if (options.local) this.places.set(LOCAL, options.local)
   }
 
   private trees(place: Place): TreeStore {
@@ -134,6 +138,7 @@ export class PiRecorder {
 
   private async rootOf(where: Where): Promise<{ place: Place; root: string; key: string }> {
     const place = where.place ?? this.local
+    if (!place) throw new Error(`No place was given for ${where.workspace}, and this recorder records nothing on its own machine.`)
     // A checkout's top does not move: asked once for each folder, not at every tool call.
     const asked = `${place.id}\0${where.workspace}`
     let root = this.roots.get(asked)
@@ -454,9 +459,10 @@ export class PiRecorder {
 
   /**
    * What an event changed, as a diff a person can read: its checkpoint
-   * against the one before it. Empty when either is no longer in the store.
+   * against the one before it, whole or for one path. Empty when either is no
+   * longer in the store.
    */
-  async diff(runId: string, checkpointId: string, place?: Place): Promise<string> {
+  async diff(runId: string, checkpointId: string, place?: Place, path?: string): Promise<string> {
     const [run, checkpoint] = await Promise.all([
       this.ledger.loadRun(runId),
       this.ledger.loadCheckpoint(runId, checkpointId),
@@ -464,7 +470,7 @@ export class PiRecorder {
     if (!run || !checkpoint?.tree) return ''
     const at = place ?? this.places.get(run.place ?? LOCAL)
     if (!at) throw new Error(`Run ${run.id} was recorded in the place "${run.place}", which this process cannot reach.`)
-    return this.trees(at).diffOf(checkpoint.tree.commit)
+    return this.trees(at).diffOf(checkpoint.tree.commit, path)
   }
 
   async closeAll(): Promise<void> {
