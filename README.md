@@ -146,6 +146,35 @@ const right = await forkConversationAt(conversation, { runId, checkpointId }, co
 // left.workspacePath, right.workspacePath (under ~/.ghostframe/workspaces by default).
 ```
 
+### A checkout in a container
+
+When an agent's checkout is in a container, git has to run there. Give the
+extension the place of each conversation, made from the environment Pi Durable
+already runs the agent's tools in:
+
+```ts
+import { createGhostFrameExtension, envPlace } from 'ghostframe/pi-durable'
+
+registry.install(
+  createGhostFrameExtension({
+    place: (api, context) =>
+      envPlace(envOf(api.conversationId), context, {
+        id: containerNameOf(api.conversationId), // one id for one container
+        store: '/work/.ghostframe/trees.git',
+        workspaces: '/work/.ghostframe/workspaces',
+      }),
+  }),
+)
+```
+
+GhostFrame then starts only `git`, `test`, `mkdir` and `find` in that place, each
+from a list of arguments and never a shell line. The trees are kept in the
+place, beside the checkout; the timeline's events stay under the GhostFrame home.
+A fork is written inside the same place, so pass the place to
+`forkConversationAt` too. The daemon cannot reach such a place, so its Fork
+button answers with a refusal for these runs: fork from the host that records
+them.
+
 What a tree checkpoint leaves out: files git ignores (so a fork has no
 `node_modules` until it installs them), and untracked files over 10 MiB, which
 the checkpoint names in `tree.skipped`. Nothing is pruned: a checkpoint is kept

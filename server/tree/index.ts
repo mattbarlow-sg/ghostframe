@@ -14,12 +14,10 @@
  *    person removes it.
  *  - A checkpoint can be written out into a new, independent workspace, so a
  *    fork never overwrites the files it was forked from.
+ *  - git runs in a `Place`: this machine, or the container a checkout is in.
  */
-import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import fs from 'node:fs/promises'
-import fsSync from 'node:fs'
-import path from 'node:path'
+import { localPlace, type Place, type RunOptions, type RunResult } from './place.js'
 import type { TreeRef } from '../../shared/types.js'
 
 /** git's well-known id of the tree that holds nothing. */
@@ -33,39 +31,6 @@ export type { TreeRef }
 export interface TreeChange {
   path: string
   kind: 'add' | 'change' | 'unlink'
-}
-
-interface RunResult {
-  stdout: string
-  stderr: string
-  exitCode: number
-}
-
-function run(
-  args: string[],
-  opts: { cwd?: string; env?: Record<string, string>; input?: string; allowFailure?: boolean } = {},
-): Promise<RunResult> {
-  return new Promise((resolve, reject) => {
-    const child = execFile(
-      'git',
-      args,
-      {
-        cwd: opts.cwd,
-        maxBuffer: 256 * 1024 * 1024,
-        encoding: 'utf8',
-        env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...opts.env },
-      },
-      (error, stdout, stderr) => {
-        const exitCode = error ? (typeof error.code === 'number' ? error.code : 1) : 0
-        if (error && !opts.allowFailure) {
-          reject(new Error(`git ${args[0]} failed: ${(stderr || error.message).trim()}`))
-          return
-        }
-        resolve({ stdout, stderr, exitCode })
-      },
-    )
-    if (opts.input !== undefined) child.stdin?.end(opts.input)
-  })
 }
 
 /** A ref name is made only from ids GhostFrame minted; refuse anything else. */
@@ -90,21 +55,24 @@ export class TreeStore {
   /** One capture at a time for a workspace: they share its private index. */
   private readonly lines = new Map<string, Promise<unknown>>()
 
-  constructor(readonly dir: string) {}
+  constructor(
+    readonly dir: string,
+    readonly place: Place = localPlace,
+  ) {}
 
   private async ready(): Promise<void> {
-    if (fsSync.existsSync(path.join(this.dir, 'HEAD'))) return
-    await fs.mkdir(this.dir, { recursive: true })
-    await run(['init', '-q', '--bare', this.dir])
+    if (await this.place.exists(`${this.dir}/HEAD`)) return
+    await this.place.mkdir(this.dir)
+    await this.place.git(['init', '-q', '--bare', this.dir])
   }
 
   private indexFile(workspace: string): string {
     const key = createHash('sha256').update(workspace).digest('hex').slice(0, 24)
-    return path.join(this.dir, 'ghostframe-index', key)
+    return `${this.dir}/ghostframe-index/${key}`
   }
 
-  private store(args: string[], opts: Parameters<typeof run>[1] = {}): Promise<RunResult> {
-    return run(['--git-dir', this.dir, ...args], opts)
+  private store(args: string[], opts: RunOptions & { allowFailure?: boolean } = {}): Promise<RunResult> {
+    return this.place.git(['--git-dir', this.dir, ...args], opts)
   }
 
   /**
@@ -126,44 +94,44 @@ export class TreeStore {
     opts: { name: string; message: string; parent?: string },
   ): Promise<TreeRef> {
     await this.ready()
-    const inside = await run(['rev-parse', '--is-inside-work-tree'], { cwd: workspace, allowFailure: true })
+    const inside = await this.place.git(['rev-parse', '--is-inside-work-tree'], { cwd: workspace, allowFailure: true })
     if (inside.exitCode !== 0 || inside.stdout.trim() !== 'true') {
       throw new Error(`${workspace} is not a git working directory, so it cannot be checkpointed. Run "git init" there first.`)
     }
 
     const [headOut, branchOut, othersOut] = await Promise.all([
-      run(['rev-parse', '--verify', '-q', 'HEAD'], { cwd: workspace, allowFailure: true }),
-      run(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: workspace, allowFailure: true }),
-      run(['ls-files', '--others', '--exclude-standard', '-z'], { cwd: workspace }),
+      this.place.git(['rev-parse', '--verify', '-q', 'HEAD'], { cwd: workspace, allowFailure: true }),
+      this.place.git(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: workspace, allowFailure: true }),
+      this.place.git(['ls-files', '--others', '--exclude-standard', '-z'], { cwd: workspace }),
     ])
     const head = headOut.exitCode === 0 ? headOut.stdout.trim() : ''
     const branch = branchOut.exitCode === 0 && branchOut.stdout.trim() ? branchOut.stdout.trim() : 'HEAD'
 
-    const skipped: string[] = []
-    for (const rel of othersOut.stdout.split('\0').filter(Boolean)) {
-      const stat = await fs.lstat(path.join(workspace, rel)).catch(() => null)
-      if (stat?.isFile() && stat.size > MAX_UNTRACKED_FILE_BYTES) skipped.push(rel)
-    }
+    const skipped = await this.place.oversized(
+      workspace,
+      othersOut.stdout.split('\0').filter(Boolean),
+      MAX_UNTRACKED_FILE_BYTES,
+    )
 
     // The private index and the store's objects: `git add` hashes what changed
     // since the last capture and writes it to the store, nowhere else.
     const indexFile = this.indexFile(workspace)
-    await fs.mkdir(path.dirname(indexFile), { recursive: true })
-    const env = { GIT_INDEX_FILE: indexFile, GIT_OBJECT_DIRECTORY: path.join(this.dir, 'objects') }
+    await this.place.mkdir(`${this.dir}/ghostframe-index`)
+    const env = { GIT_INDEX_FILE: indexFile, GIT_OBJECT_DIRECTORY: `${this.dir}/objects` }
     const excludes = skipped.map((rel) => `:(exclude,literal)${rel}`)
-    await run(['add', '--all', '--', '.', ...excludes], { cwd: workspace, env })
+    await this.place.git(['add', '--all', '--', '.', ...excludes], { cwd: workspace, env })
     if (skipped.length > 0) {
       // A file that grew past the limit since the last capture leaves the tree.
-      await run(['--literal-pathspecs', 'rm', '-q', '--cached', '--ignore-unmatch', '--', ...skipped], {
+      await this.place.git(['--literal-pathspecs', 'rm', '-q', '--cached', '--ignore-unmatch', '--', ...skipped], {
         cwd: workspace,
         env,
       })
     }
-    const tree = (await run(['write-tree'], { cwd: workspace, env })).stdout.trim()
+    const tree = (await this.place.git(['write-tree'], { cwd: workspace, env })).stdout.trim()
 
     const parents = opts.parent ? ['-p', opts.parent] : []
     const commit = (
-      await this.store(['commit-tree', '--no-gpg-sign', ...parents, tree], { input: opts.message, env: IDENTITY })
+      await this.store(['commit-tree', '--no-gpg-sign', ...parents, '-m', opts.message, tree], { env: IDENTITY })
     ).stdout.trim()
     const ref = `refs/ghostframe/${opts.name}`
     await this.store(['update-ref', ref, commit])
@@ -193,7 +161,7 @@ export class TreeStore {
   /** Whether the store still holds a checkpoint's commit. */
   async has(commit: string): Promise<boolean> {
     if (!/^[0-9a-f]{40,64}$/.test(commit)) return false
-    if (!fsSync.existsSync(path.join(this.dir, 'HEAD'))) return false
+    if (!(await this.place.exists(`${this.dir}/HEAD`))) return false
     return (await this.store(['cat-file', '-e', `${commit}^{commit}`], { allowFailure: true })).exitCode === 0
   }
 
@@ -215,39 +183,37 @@ export class TreeStore {
     if (!(await this.has(tree.commit))) {
       throw new Error(`The checkpoint's files (${tree.commit.slice(0, 7)}) are not in the store at ${this.dir}, so it cannot be forked.`)
     }
-    const existing = await fs.readdir(dest).catch(() => null)
-    if (existing && existing.length > 0) {
+    if (!(await this.place.empty(dest))) {
       throw new Error(`${dest} already holds files. Give a folder that does not exist yet, so nothing is overwritten.`)
     }
-    await fs.mkdir(path.dirname(dest), { recursive: true })
+    await this.place.mkdir(dest)
 
     const source = opts.source
     const history =
       Boolean(source && tree.head) &&
-      fsSync.existsSync(source!) &&
-      (await run(['cat-file', '-e', `${tree.head}^{commit}`], { cwd: source, allowFailure: true })).exitCode === 0
+      (await this.place.exists(source!)) &&
+      (await this.place.git(['cat-file', '-e', `${tree.head}^{commit}`], { cwd: source, allowFailure: true })).exitCode === 0
 
     if (history) {
-      await run(['clone', '-q', '--no-checkout', '--no-tags', source!, dest])
+      await this.place.git(['clone', '-q', '--no-checkout', '--no-tags', source!, dest])
       // The clone's origin would be the workspace it was forked from. Point it
       // where that workspace pushes, or nowhere.
-      const upstream = await run(['remote', 'get-url', 'origin'], { cwd: source, allowFailure: true })
+      const upstream = await this.place.git(['remote', 'get-url', 'origin'], { cwd: source, allowFailure: true })
       if (upstream.exitCode === 0 && upstream.stdout.trim()) {
-        await run(['remote', 'set-url', 'origin', upstream.stdout.trim()], { cwd: dest })
+        await this.place.git(['remote', 'set-url', 'origin', upstream.stdout.trim()], { cwd: dest })
       } else {
-        await run(['remote', 'remove', 'origin'], { cwd: dest })
+        await this.place.git(['remote', 'remove', 'origin'], { cwd: dest })
       }
-      await run(['checkout', '-q', '-b', opts.branch, tree.head], { cwd: dest })
+      await this.place.git(['checkout', '-q', '-b', opts.branch, tree.head], { cwd: dest })
     } else {
-      await fs.mkdir(dest, { recursive: true })
-      await run(['init', '-q', '-b', opts.branch, dest])
+      await this.place.git(['init', '-q', '-b', opts.branch, dest])
     }
 
-    await run(['fetch', '-q', '--no-tags', this.dir, tree.ref], { cwd: dest })
-    await run(['read-tree', '--reset', '-u', tree.tree], { cwd: dest })
+    await this.place.git(['fetch', '-q', '--no-tags', this.dir, tree.ref], { cwd: dest })
+    await this.place.git(['read-tree', '--reset', '-u', tree.tree], { cwd: dest })
     // With history, leave the index at HEAD so the checkpoint's work shows as
     // modified and untracked files, as it did where it was captured.
-    if (history) await run(['reset', '-q'], { cwd: dest })
+    if (history) await this.place.git(['reset', '-q'], { cwd: dest })
     return { path: dest, history }
   }
 }

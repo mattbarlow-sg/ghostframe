@@ -15,11 +15,9 @@
 import { createHash } from 'node:crypto'
 import path from 'node:path'
 import type { Checkpoint, ConversationPoint, ForkResult, Run, RunEvent, TreeRef } from '../../shared/types.js'
-import * as G from '../git/index.js'
 import {
   appendEvent,
   ensureLayout,
-  ghostHome,
   listCheckpoints,
   listRuns,
   loadCheckpoint,
@@ -29,6 +27,7 @@ import {
   saveRun,
 } from '../storage/index.js'
 import { TreeStore } from '../tree/index.js'
+import { localPlace, type Place } from '../tree/place.js'
 import { bus } from '../core/bus.js'
 import { extractHosts, flagSensitive } from '../core/sensitive.js'
 
@@ -39,6 +38,9 @@ interface Inflight {
 }
 
 interface Recording {
+  place: Place
+  trees: TreeStore
+  root: string
   run: Run
   /** The newest checkpoint of the checkout: what the next one is compared with. */
   last: TreeRef
@@ -47,14 +49,19 @@ interface Recording {
   written: Set<string>
 }
 
-export interface ToolStart {
+/** Where a checkout is: its path, and the place it lives in when that is not this machine. */
+export interface Where {
   workspace: string
+  /** Default: this machine. */
+  place?: Place
+}
+
+export interface ToolStart extends Where {
   agent: string
   callId: string
 }
 
-export interface ToolEnd {
-  workspace: string
+export interface ToolEnd extends Where {
   /** The name the timeline shows for the agent. */
   agent: string
   conversationId: string
@@ -66,8 +73,7 @@ export interface ToolEnd {
   isError?: boolean
 }
 
-export interface RoundEnd {
-  workspace: string
+export interface RoundEnd extends Where {
   agent: string
   conversationId: string
   assistantEntryId: string
@@ -75,12 +81,12 @@ export interface RoundEnd {
 }
 
 export function treeStoreDir(): string {
-  return path.join(ghostHome(), 'trees.git')
+  return localPlace.store
 }
 
 /** The folder a fork's workspace is written to when none is given. */
 export function workspacesDir(): string {
-  return path.join(ghostHome(), 'workspaces')
+  return localPlace.workspaces
 }
 
 function stableId(prefix: string, ...parts: string[]): string {
@@ -91,18 +97,29 @@ export class PiRecorder {
   private readonly recordings = new Map<string, Recording>()
   /** One thing at a time for a checkout, so "since the last checkpoint" means something. */
   private readonly lines = new Map<string, Promise<unknown>>()
-  private store: TreeStore | undefined
+  private readonly stores = new Map<string, TreeStore>()
+  /** The places this process was shown, so a run can be forked or closed by its id. */
+  private readonly places = new Map<string, Place>([[localPlace.id, localPlace]])
 
-  private trees(): TreeStore {
-    // Made on first use, so GHOSTFRAME_HOME is read when recording begins.
-    this.store ??= new TreeStore(treeStoreDir())
-    return this.store
+  private trees(place: Place): TreeStore {
+    this.places.set(place.id, place)
+    // Keyed by the store too: the local one moves with GHOSTFRAME_HOME.
+    const key = `${place.id}\0${place.store}`
+    let store = this.stores.get(key)
+    if (!store) this.stores.set(key, (store = new TreeStore(place.store, place)))
+    return store
   }
 
-  private inLine<T>(root: string, work: () => Promise<T>): Promise<T> {
-    const before = this.lines.get(root) ?? Promise.resolve()
+  private async rootOf(where: Where): Promise<{ place: Place; root: string; key: string }> {
+    const place = where.place ?? localPlace
+    const root = (await place.git(['rev-parse', '--show-toplevel'], { cwd: where.workspace })).stdout.trim()
+    return { place, root, key: `${place.id}\0${root}` }
+  }
+
+  private inLine<T>(key: string, work: () => Promise<T>): Promise<T> {
+    const before = this.lines.get(key) ?? Promise.resolve()
     const next = before.catch(() => undefined).then(work)
-    this.lines.set(root, next)
+    this.lines.set(key, next)
     return next
   }
 
@@ -113,50 +130,65 @@ export class PiRecorder {
 
   /** The run that records a checkout, begun or picked up again. */
   async open(
-    workspace: string,
+    workspace: string | Where,
     opts: { title?: string; parentRunId?: string; forkedFromCheckpointId?: string } = {},
   ): Promise<Run> {
-    const root = await G.repoRoot(workspace)
-    return (await this.inLine(root, () => this.recording(root, opts))).run
+    const at = await this.rootOf(typeof workspace === 'string' ? { workspace } : workspace)
+    return (await this.inLine(at.key, () => this.recording(at, opts))).run
   }
 
   private async recording(
-    root: string,
+    at: { place: Place; root: string; key: string },
     opts: { title?: string; parentRunId?: string; forkedFromCheckpointId?: string } = {},
   ): Promise<Recording> {
-    const known = this.recordings.get(root)
+    const { place, root } = at
+    const known = this.recordings.get(at.key)
     if (known) return known
+    const trees = this.trees(place)
     await ensureLayout()
 
     // A run left open by a process that stopped is picked up where it was.
     const open = (await listRuns()).find(
-      (run) => run.source === 'pi-durable' && run.status === 'recording' && run.repoPath === root,
+      (run) =>
+        run.source === 'pi-durable' &&
+        run.status === 'recording' &&
+        run.repoPath === root &&
+        (run.place ?? localPlace.id) === place.id,
     )
     if (open) {
       const checkpoints = (await listCheckpoints(open.id)).filter((cp) => cp.tree)
       const last = checkpoints[checkpoints.length - 1]?.tree
-      if (last && (await this.trees().has(last.commit))) {
+      if (last && (await trees.has(last.commit))) {
         const recording: Recording = {
+          place,
+          trees,
+          root,
           run: open,
           last,
           inflight: new Map(),
           written: new Set(checkpoints.map((cp) => cp.id)),
         }
-        this.recordings.set(root, recording)
+        this.recordings.set(at.key, recording)
         return recording
       }
     }
 
-    const [branch, head] = await Promise.all([G.currentBranch(root), G.headCommit(root)])
+    const [branchOut, headOut] = await Promise.all([
+      place.git(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: root, allowFailure: true }),
+      place.git(['rev-parse', '--verify', '-q', 'HEAD'], { cwd: root, allowFailure: true }),
+    ])
+    const branch = (branchOut.exitCode === 0 && branchOut.stdout.trim()) || 'HEAD'
+    const head = headOut.exitCode === 0 ? headOut.stdout.trim() : ''
     const run: Run = {
       id: newId('run'),
       repoPath: root,
-      repoName: path.basename(root),
+      repoName: root.split(/[\\/]/).filter(Boolean).pop() ?? root,
       branch,
       headCommit: head,
       startedAt: Date.now(),
       status: 'recording',
       source: 'pi-durable',
+      ...(place.id === localPlace.id ? {} : { place: place.id }),
       ...(opts.title ? { title: opts.title } : {}),
       ...(opts.parentRunId ? { parentRunId: opts.parentRunId } : {}),
       ...(opts.forkedFromCheckpointId ? { forkedFromCheckpointId: opts.forkedFromCheckpointId } : {}),
@@ -165,7 +197,7 @@ export class PiRecorder {
 
     const eventId = newId('evt')
     const id = newId('cp')
-    const tree = await this.trees().capture(root, { name: `${run.id}/${id}`, message: `ghostframe baseline ${run.id}` })
+    const tree = await trees.capture(root, { name: `${run.id}/${id}`, message: `ghostframe baseline ${run.id}` })
     const baseline: Checkpoint = {
       id,
       runId: run.id,
@@ -191,8 +223,8 @@ export class PiRecorder {
       checkpointId: baseline.id,
     })
 
-    const recording: Recording = { run, last: tree, inflight: new Map(), written: new Set([id]) }
-    this.recordings.set(root, recording)
+    const recording: Recording = { place, trees, root, run, last: tree, inflight: new Map(), written: new Set([id]) }
+    this.recordings.set(at.key, recording)
     bus.publish({ type: 'run', run })
     bus.publish({ type: 'runs-changed' })
     return recording
@@ -203,8 +235,8 @@ export class PiRecorder {
    * checkout together; writes nothing. Safe to call again for the same call.
    */
   async toolStarted(input: ToolStart): Promise<void> {
-    const root = await G.repoRoot(input.workspace)
-    const recording = await this.inLine(root, () => this.recording(root))
+    const at = await this.rootOf(input)
+    const recording = await this.inLine(at.key, () => this.recording(at))
     if (recording.inflight.has(input.callId)) return
     const mine: Inflight = { agent: input.agent, overlapped: new Set() }
     for (const other of recording.inflight.values()) {
@@ -221,10 +253,10 @@ export class PiRecorder {
    * recorded before.
    */
   async toolDone(input: ToolEnd): Promise<RunEvent | null> {
-    const root = await G.repoRoot(input.workspace)
-    return this.inLine(root, async () => {
-      const recording = await this.recording(root)
-      const { run } = recording
+    const at = await this.rootOf(input)
+    return this.inLine(at.key, async () => {
+      const recording = await this.recording(at)
+      const { run, trees, root } = recording
       const mine = recording.inflight.get(input.callId)
       recording.inflight.delete(input.callId)
       // A call that began while this one ran overlapped it; one that ended
@@ -236,14 +268,14 @@ export class PiRecorder {
       if (recording.written.has(id)) return null
 
       const before = recording.last
-      const tree = await this.trees().capture(root, {
+      const tree = await trees.capture(root, {
         name: `${run.id}/${id}`,
         message: `ghostframe tool ${input.toolName} ${input.callId}`,
         parent: before.commit,
       })
       const [changes, diff] = await Promise.all([
-        this.trees().changes(before.tree, tree.tree),
-        this.trees().diff(before.tree, tree.tree),
+        trees.changes(before.tree, tree.tree),
+        trees.diff(before.tree, tree.tree),
       ])
 
       const eventId = newId('evt')
@@ -301,17 +333,17 @@ export class PiRecorder {
    * the round's last result entry. A repeat returns the one already written.
    */
   async roundDone(input: RoundEnd): Promise<Checkpoint> {
-    const root = await G.repoRoot(input.workspace)
-    return this.inLine(root, async () => {
-      const recording = await this.recording(root)
-      const { run } = recording
+    const at = await this.rootOf(input)
+    return this.inLine(at.key, async () => {
+      const recording = await this.recording(at)
+      const { run, trees, root } = recording
       const id = stableId('cp', run.id, input.conversationId, 'round', input.assistantEntryId)
       if (recording.written.has(id)) {
         const kept = await loadCheckpoint(run.id, id)
         if (kept) return kept
       }
 
-      const tree = await this.trees().capture(root, {
+      const tree = await trees.capture(root, {
         name: `${run.id}/${id}`,
         message: `ghostframe round ${input.conversationId} ${input.assistantEntryId}`,
         parent: recording.last.commit,
@@ -356,18 +388,28 @@ export class PiRecorder {
   }
 
   /** Ends the recording of a checkout. Its checkpoints are kept. */
-  async close(workspace: string): Promise<Run | null> {
-    const root = await G.repoRoot(workspace)
-    return this.inLine(root, async () => {
-      const recording = this.recordings.get(root)
+  async close(workspace: string | Where): Promise<Run | null> {
+    const at = await this.rootOf(typeof workspace === 'string' ? { workspace } : workspace)
+    return this.closeKey(at.key)
+  }
+
+  private closeKey(key: string): Promise<Run | null> {
+    return this.inLine(key, async () => {
+      const recording = this.recordings.get(key)
       if (!recording) return null
-      this.recordings.delete(root)
+      this.recordings.delete(key)
       return endRun(recording.run)
     })
   }
 
+  /** Ends a run this process records, without asking its place anything. */
+  async closeRun(runId: string): Promise<Run | null> {
+    for (const [key, recording] of this.recordings) if (recording.run.id === runId) return this.closeKey(key)
+    return null
+  }
+
   async closeAll(): Promise<void> {
-    await Promise.all([...this.recordings.keys()].map((root) => this.close(root).catch(() => null)))
+    await Promise.all([...this.recordings.keys()].map((key) => this.closeKey(key).catch(() => null)))
   }
 
   /**
@@ -375,23 +417,44 @@ export class PiRecorder {
    * records it, tied to the run it came from. The checkout the checkpoint was
    * taken in is not touched, and its recording goes on.
    */
-  async fork(runId: string, checkpointId: string, opts: { dest?: string; title?: string } = {}): Promise<ForkResult> {
+  async fork(
+    runId: string,
+    checkpointId: string,
+    opts: { dest?: string; title?: string; place?: Place } = {},
+  ): Promise<ForkResult> {
     const [run, checkpoint] = await Promise.all([loadRun(runId), loadCheckpoint(runId, checkpointId)])
     if (!run || !checkpoint) throw new Error(`There is no checkpoint ${checkpointId} in run ${runId}.`)
     if (!checkpoint.tree) {
       throw new Error(`Checkpoint ${checkpointId} is a patch, not a tree, so it has no workspace of its own to fork into.`)
     }
+    if (opts.place && opts.place.id !== (run.place ?? localPlace.id)) {
+      throw new Error(
+        `Run ${run.id} was recorded in the place "${run.place ?? localPlace.id}", not "${opts.place.id}". Give the place it was recorded in.`,
+      )
+    }
+    const place = opts.place ?? this.places.get(run.place ?? localPlace.id)
+    if (!place) {
+      throw new Error(
+        `Run ${run.id} was recorded in the place "${run.place}", which this process cannot reach. Fork it from the process that records it.`,
+      )
+    }
     const name = newId('fork')
-    const dest = path.resolve(opts.dest ?? path.join(workspacesDir(), name))
-    const made = await this.trees().materialise(checkpoint.tree, dest, {
+    const dest =
+      place.id === localPlace.id
+        ? path.resolve(opts.dest ?? path.join(place.workspaces, name))
+        : (opts.dest ?? `${place.workspaces}/${name}`)
+    const made = await this.trees(place).materialise(checkpoint.tree, dest, {
       source: run.repoPath,
       branch: `ghostframe/${name}`,
     })
-    const forked = await this.open(made.path, {
-      title: opts.title ?? `Fork of ${run.title ?? run.repoName} @ ${checkpoint.id}`,
-      parentRunId: run.id,
-      forkedFromCheckpointId: checkpoint.id,
-    })
+    const forked = await this.open(
+      { workspace: made.path, place },
+      {
+        title: opts.title ?? `Fork of ${run.title ?? run.repoName} @ ${checkpoint.id}`,
+        parentRunId: run.id,
+        forkedFromCheckpointId: checkpoint.id,
+      },
+    )
     return {
       run: forked,
       fromCheckpointId: checkpoint.id,
@@ -428,8 +491,8 @@ export const piRecorder = new PiRecorder()
 export async function stopPiRun(runId: string): Promise<Run | null> {
   const run = await loadRun(runId)
   if (!run || run.source !== 'pi-durable') return null
-  const closed = await piRecorder.close(run.repoPath).catch(() => null)
-  if (closed && closed.id === run.id) return closed
+  const closed = await piRecorder.closeRun(run.id)
+  if (closed) return closed
   if (run.status !== 'recording') return run
   return endRun(run)
 }

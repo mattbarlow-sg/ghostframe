@@ -32,6 +32,12 @@ export interface Run {
    * lets several agents work in the one checkout.
    */
   source?: 'pi-durable'
+  /**
+   * Where the checkout lives when it is not on this machine, for example a
+   * container's name. `repoPath` is then a path in that place, and only the
+   * process that records the run can reach it.
+   */
+  place?: string
 }
 
 /** A checkpoint's files as one git tree in GhostFrame's own store. */

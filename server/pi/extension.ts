@@ -24,7 +24,9 @@ import {
 } from '@earendil-works/pi-durable'
 import type { Checkpoint, ForkResult } from '../../shared/types.js'
 import { loadCheckpoint } from '../storage/index.js'
-import { piRecorder, type PiRecorder } from './recorder.js'
+import type { ExecutionEnv } from '@earendil-works/pi-durable/env'
+import { commandPlace, type Place } from '../tree/place.js'
+import { piRecorder, type PiRecorder, type Where } from './recorder.js'
 
 type HookContext = Parameters<HookApi['entries']>[3]
 
@@ -38,19 +40,63 @@ export interface GhostFrameExtensionOptions {
    * `cwd`. A conversation with no checkout is not recorded.
    */
   workspace?: (api: HookApi, context: HookContext) => string | undefined | Promise<string | undefined>
+  /**
+   * The place a conversation's checkout lives in, when it is not this
+   * machine: for a container, a `commandPlace` over the host's way to start a
+   * program there. Git then runs in that place and the tree store is kept
+   * there, beside the checkout. Default: this machine.
+   */
+  place?: (api: HookApi, context: HookContext) => Place | undefined | Promise<Place | undefined>
   /** The name the timeline shows for a conversation's agent. Default: the conversation's id. */
   agent?: (api: HookApi, context: HookContext) => string | undefined | Promise<string | undefined>
   /** Told when recording failed. Default: nothing; the agent is never disturbed. */
   onError?: (error: Error, where: 'beforeTool' | 'afterTool' | 'afterTools') => void
 }
 
+/**
+ * A place over a Pi Durable execution environment: git runs through the
+ * environment's own `exec`, with a list of arguments and no shell, so a
+ * checkout in a container is recorded where it is. `id` names the place (one
+ * id for one container); `store` and `workspaces` are paths in it.
+ */
+export function envPlace(
+  env: ExecutionEnv,
+  context: Parameters<ExecutionEnv['exec']>[2],
+  options: { id: string; store: string; workspaces: string },
+): Place {
+  return commandPlace({
+    ...options,
+    exec: async (argv, run) => {
+      let stdout = ''
+      let stderr = ''
+      const result = await env.exec(
+        argv,
+        {
+          ...(run.cwd ? { cwd: run.cwd } : {}),
+          ...(run.env ? { env: run.env } : {}),
+          onOutput: (text, _context, info) => {
+            if (info.stream === 'stderr') stderr += text
+            else stdout += text
+          },
+        },
+        context,
+      )
+      if (!result.ok) return { stdout, stderr: stderr || String(result.error.message ?? result.error), exitCode: 1 }
+      return { stdout, stderr, exitCode: result.value.exitCode }
+    },
+  })
+}
+
 export function createGhostFrameExtension(options: GhostFrameExtensionOptions = {}) {
   const recorder = options.recorder ?? piRecorder
 
-  const workspaceOf = async (api: HookApi, context: HookContext): Promise<string | undefined> => {
-    if (options.workspace) return (await options.workspace(api, context)) || undefined
-    const agent = await api.snapshot(AgentDoc, api.conversationId, context)
-    return agent?.cwd || undefined
+  const whereOf = async (api: HookApi, context: HookContext): Promise<Where | undefined> => {
+    const workspace = options.workspace
+      ? await options.workspace(api, context)
+      : (await api.snapshot(AgentDoc, api.conversationId, context))?.cwd
+    if (!workspace) return undefined
+    const place = options.place ? await options.place(api, context) : undefined
+    return { workspace, ...(place ? { place } : {}) }
   }
   const agentOf = async (api: HookApi, context: HookContext): Promise<string> =>
     (options.agent ? await options.agent(api, context) : undefined) || String(api.conversationId)
@@ -73,19 +119,19 @@ export function createGhostFrameExtension(options: GhostFrameExtensionOptions = 
       hook(ToolTask, {
         beforeTool: async (call, api, context) => {
           await quietly('beforeTool', async () => {
-            const workspace = await workspaceOf(api, context)
-            if (!workspace) return
-            await recorder.toolStarted({ workspace, agent: await agentOf(api, context), callId: call.id })
+            const where = await whereOf(api, context)
+            if (!where) return
+            await recorder.toolStarted({ ...where, agent: await agentOf(api, context), callId: call.id })
           })
           return undefined
         },
         afterTool: async (call, result, api, context) => {
           await quietly('afterTool', async () => {
-            const workspace = await workspaceOf(api, context)
-            if (!workspace) return
+            const where = await whereOf(api, context)
+            if (!where) return
             const described = describe(call.arguments)
             await recorder.toolDone({
-              workspace,
+              ...where,
               agent: await agentOf(api, context),
               conversationId: String(api.conversationId),
               callId: call.id,
@@ -101,10 +147,10 @@ export function createGhostFrameExtension(options: GhostFrameExtensionOptions = 
       hook(GenerationTask, {
         afterTools: async (assistant, results, api, context) => {
           await quietly('afterTools', async () => {
-            const workspace = await workspaceOf(api, context)
-            if (!workspace) return
+            const where = await whereOf(api, context)
+            if (!where) return
             await recorder.roundDone({
-              workspace,
+              ...where,
               agent: await agentOf(api, context),
               conversationId: String(api.conversationId),
               assistantEntryId: String(assistant),
@@ -153,6 +199,8 @@ export async function forkConversationAt(
     title?: string
     agent?: ConversationCreateOptions['agent']
     recorder?: PiRecorder
+    /** The place the run was recorded in, when it is not this machine. */
+    place?: Place
   } = {},
 ): Promise<ConversationFork> {
   const checkpoint = await loadCheckpoint(point.runId, point.checkpointId)
@@ -171,6 +219,7 @@ export async function forkConversationAt(
   const fork = await recorder.fork(point.runId, point.checkpointId, {
     ...(options.dest ? { dest: options.dest } : {}),
     ...(options.title ? { title: options.title } : {}),
+    ...(options.place ? { place: options.place } : {}),
   })
   const workspacePath = fork.workspacePath!
   const forked = await conversation.fork(

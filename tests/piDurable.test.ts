@@ -166,6 +166,42 @@ describe('the GhostFrame extension on Pi Durable', () => {
     await expect(mod.forkConversationAt(other, { runId, checkpointId: rounds[0].id }, context)).rejects.toThrow(/belongs to conversation/)
   })
 
+  it('records a checkout it reaches only through the environment, as in a container', async () => {
+    const box = await fs.mkdtemp(path.join(home, 'box-'))
+    const inside = await makeTempRepo('pd-box')
+    const env = new NodeExecutionEnv({ cwd: inside })
+    const place = mod.envPlace(env, context, { id: 'box-9', store: `${box}/trees.git`, workspaces: `${box}/workspaces` })
+
+    const models = createModels()
+    models.setProvider(faux.provider)
+    const registry = createRegistry()
+    registry.install(CodingTools)
+    registry.install(mod.createGhostFrameExtension({ place: () => place, onError: (error) => errors.push(error) }))
+    const boxed = await Harness.open(new MemoryStorage(), { models, registry, env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? inside }) }, context)
+    const model = faux.getModel('one')!
+    const conversation = await boxed.root(context, { agent: { model: { provider: model.provider, modelId: model.id }, cwd: inside } })
+
+    const before = errors.length
+    faux.setResponses([bash('printf "in the box\\n" > boxed.txt'), fauxAssistantMessage('Done.')])
+    await say(conversation, 'Write a file.')
+    expect(errors.slice(before)).toEqual([])
+
+    const run = await recorder.open({ workspace: inside, place })
+    expect(run.place).toBe('box-9')
+    const edits = (await storage.loadEvents(run.id)).filter((e: RunEvent) => e.type === 'agent_tool')
+    expect(edits).toHaveLength(1)
+    expect(edits[0].files).toEqual(['boxed.txt'])
+    expect(edits[0].diff).toContain('+in the box')
+    expect(fsSync.existsSync(path.join(box, 'trees.git', 'HEAD'))).toBe(true)
+
+    const round = (await storage.listCheckpoints(run.id)).find((cp) => cp.boundary === 'round')!
+    const fork = await mod.forkConversationAt(conversation, { runId: run.id, checkpointId: round.id }, context, { place })
+    expect(fork.workspacePath.startsWith(`${box}/workspaces/`)).toBe(true)
+    expect(await fs.readFile(path.join(fork.workspacePath, 'boxed.txt'), 'utf8')).toBe('in the box\n')
+    await boxed.close(context)
+    await cleanup(inside)
+  })
+
   it('never disturbs the agent when recording fails', async () => {
     const plain = await fs.mkdtemp(path.join(home, 'not-a-repo-'))
     const lone = await harness.createConversation(
