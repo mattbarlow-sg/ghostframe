@@ -141,7 +141,7 @@ export async function startRun(opts: StartRunOptions): Promise<Run> {
       })
     },
   })
-  watcher.start()
+  await watcher.start()
 
   sessions.set(run.id, { run, watcher, suppressed: false, queue: Promise.resolve() })
   publishRun(run)
@@ -373,6 +373,9 @@ export async function reconcileOnStartup(): Promise<void> {
   const { listRuns } = await import('../storage/index.js')
   for (const run of await listRuns()) {
     if (run.status !== 'recording' || sessions.has(run.id)) continue
+    // A Pi Durable run is recorded by the agents' own process, which this
+    // daemon cannot see: it is not abandoned because no watcher holds it.
+    if (run.source === 'pi-durable') continue
     const events = await loadEvents(run.id)
     const last = events[events.length - 1]
     await saveRun({

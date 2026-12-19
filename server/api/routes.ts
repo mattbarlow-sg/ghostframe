@@ -9,6 +9,7 @@ import { RestoreAbortedError, restoreCheckpoint } from '../checkpoint/index.js'
 import { analyseRegression } from '../core/analysis.js'
 import { bus, trackStream } from '../core/bus.js'
 import * as recorder from '../core/recorder.js'
+import { piRecorder, stopPiRun } from '../pi/recorder.js'
 import { isTestCommand, runCommand } from '../core/shell.js'
 import { exportRun, importTrace, TraceError } from '../trace/index.js'
 import {
@@ -117,6 +118,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.post<{ Params: { id: string } }>('/api/runs/:id/stop', async (req, reply) => {
     const run = await loadRun(req.params.id)
     if (!run) return httpError(reply, 404, `Unknown run: ${req.params.id}`)
+    if (run.source === 'pi-durable') return { run: (await stopPiRun(run.id)) ?? run }
     return { run: await recorder.stopRun(run.id) }
   })
 
@@ -263,6 +265,15 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       const found = await findCheckpoint(req.params.id, req.params.runId)
       if (!found) return httpError(reply, 404, `Unknown checkpoint: ${req.params.id}`)
       const { run, checkpoint } = found
+      if (checkpoint.tree) {
+        // Agents may be at work in this checkout. Their files are never
+        // overwritten: a tree checkpoint is forked into a workspace of its own.
+        return httpError(
+          reply,
+          409,
+          `Checkpoint ${checkpoint.id} was recorded from a Pi Durable agent and is not restored over the checkout. Fork it instead: that writes its files to a new workspace.`,
+        )
+      }
       if (run.readOnly || !recorder.repoExists(run.repoPath)) {
         return httpError(
           reply,
@@ -295,6 +306,15 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       const found = await findCheckpoint(req.params.id, req.params.runId)
       if (!found) return httpError(reply, 404, `Unknown checkpoint: ${req.params.id}`)
       const { run, checkpoint } = found
+      if (checkpoint.tree) {
+        try {
+          return await piRecorder.fork(run.id, checkpoint.id, {
+            ...(req.body?.title ? { title: req.body.title } : {}),
+          })
+        } catch (err) {
+          return httpError(reply, 409, `Fork failed: ${(err as Error).message}`)
+        }
+      }
       if (run.readOnly || !recorder.repoExists(run.repoPath)) {
         return httpError(reply, 400, `This trace is read-only: ${run.repoPath} is not available.`)
       }

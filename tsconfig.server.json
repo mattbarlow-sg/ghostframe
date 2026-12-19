@@ -7,7 +7,7 @@
     "moduleResolution": "NodeNext",
     "types": ["node"],
     "noEmit": false,
-    "declaration": false,
+    "declaration": true,
     "sourceMap": true
   },
   "include": ["server/**/*.ts", "shared/**/*.ts"]

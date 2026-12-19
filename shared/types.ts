@@ -26,6 +26,39 @@ export interface Run {
   imported?: boolean
   /** Imported runs whose repoPath no longer resolves are read-only. */
   readOnly?: boolean
+  /**
+   * What records the run. Absent: the file watcher. `pi-durable`: the Pi
+   * Durable extension, which checkpoints at tool and round boundaries and
+   * lets several agents work in the one checkout.
+   */
+  source?: 'pi-durable'
+}
+
+/** A checkpoint's files as one git tree in GhostFrame's own store. */
+export interface TreeRef {
+  commit: string
+  tree: string
+  /** The workspace's HEAD at capture; empty before a first commit. */
+  head: string
+  branch: string
+  /** The ref in the store that keeps the commit. */
+  ref: string
+  /** Untracked files left out because of their size. */
+  skipped?: string[]
+}
+
+/** Where in a Pi Durable conversation a checkpoint was taken. */
+export interface ConversationPoint {
+  conversationId: string
+  /** The model response that made the round's tool calls. */
+  assistantEntryId: string
+  /** The round's tool results, in call order. */
+  resultEntryIds: string[]
+  /**
+   * The entry to fork the conversation at: the round's last result, so the
+   * fork has seen exactly what the files of this checkpoint hold.
+   */
+  forkEntryId: string
 }
 
 export type EventType =
@@ -90,6 +123,16 @@ export interface RunEvent {
   /** Which agent produced this, e.g. `claude-code`. */
   agent?: string
   agentSessionId?: string
+  /** Pi Durable: the conversation the event belongs to. */
+  conversationId?: string
+  /** Pi Durable: the id of the tool call. */
+  toolCallId?: string
+  /**
+   * Other agents that had a tool running in the same checkout while this one
+   * ran. The files of this event may hold their work too: the credit is
+   * shared, and the timeline must not say otherwise.
+   */
+  sharedWith?: string[]
   /** Touched paths that look like credentials. */
   sensitivePaths?: string[]
   /** Remote hosts that appeared in a command the agent ran. */
@@ -119,6 +162,17 @@ export interface Checkpoint {
   /** Set on checkpoints created automatically right before a restore. */
   safety?: boolean
   label?: string
+  /**
+   * Set on a tree checkpoint, whose files are a git tree in the store.
+   * `trackedPatch` and `untrackedFiles` are empty then.
+   */
+  tree?: TreeRef
+  /** `tool`: after one tool call. `round`: after every tool of a round. */
+  boundary?: 'baseline' | 'tool' | 'round'
+  /** Set on a round checkpoint: the point a conversation can be forked at. */
+  conversation?: ConversationPoint
+  /** The agent whose tool call or round this checkpoint closes. */
+  agent?: string
 }
 
 export interface RepoInfo {
@@ -147,8 +201,13 @@ export interface RestoreResult {
 
 export interface ForkResult {
   run: Run
-  safetyCheckpointId: string
+  /** Absent for a tree checkpoint: nothing was overwritten, so nothing was backed up. */
+  safetyCheckpointId?: string
   fromCheckpointId: string
+  /** Set for a tree checkpoint: the new, independent workspace. */
+  workspacePath?: string
+  /** Set when the checkpoint closes a round: the entry to fork the conversation at. */
+  forkEntryId?: string
 }
 
 export interface RegressionAnalysis {

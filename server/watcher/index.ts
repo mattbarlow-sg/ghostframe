@@ -45,7 +45,8 @@ export class RepoWatcher {
     this.ignoreNames = new Set([...DEFAULT_IGNORES, ...(opts.ignore ?? [])])
   }
 
-  start(): void {
+  /** Resolves once the first scan is done: an edit made before that is not seen. */
+  start(): Promise<void> {
     const root = this.opts.repoPath
     this.watcher = chokidar.watch(root, {
       ignoreInitial: true,
@@ -67,6 +68,8 @@ export class RepoWatcher {
       .on('change', (p: string) => this.record(p, 'change'))
       .on('unlink', (p: string) => this.record(p, 'unlink'))
       .on('error', (err: unknown) => this.opts.onError?.(err as Error))
+    const watcher = this.watcher
+    return new Promise((resolve) => watcher.once('ready', () => resolve()))
   }
 
   private record(absolute: string, kind: FileChange['kind']): void {

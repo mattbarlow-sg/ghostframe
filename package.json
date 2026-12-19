@@ -8,6 +8,13 @@
   "bin": {
     "ghostframe": "./bin/ghostframe.js"
   },
+  "exports": {
+    "./pi-durable": {
+      "types": "./dist/server/pi/index.d.ts",
+      "default": "./dist/server/pi/index.js"
+    },
+    "./package.json": "./package.json"
+  },
   "files": [
     "bin",
     "dist"
@@ -38,7 +45,17 @@
     "react-dom": "^18.3.1",
     "zustand": "^5.0.2"
   },
+  "peerDependencies": {
+    "@earendil-works/pi-durable": "1.10.0"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-durable": {
+      "optional": true
+    }
+  },
   "devDependencies": {
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-durable": "1.10.0",
     "@eslint/js": "^9.17.0",
     "@types/node": "^22.10.2",
     "@types/react": "^18.3.17",

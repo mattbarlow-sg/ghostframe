@@ -110,6 +110,57 @@ If nothing shows up, run `ghostframe doctor` — hooks are deliberately silent s
 they can never break a coding session, which means `doctor` is the only place
 that will tell you what is wrong.
 
+## Pi Durable agents
+
+For agents that run on [Pi Durable](https://github.com/earendil-works/pi/tree/main/packages/durable)
+GhostFrame records by the agent's own steps instead of by watching files. Install
+the extension in your registry and nothing else changes:
+
+```ts
+import { createGhostFrameExtension, forkConversationAt } from 'ghostframe/pi-durable'
+
+registry.install(createGhostFrameExtension())
+```
+
+It uses only what Pi Durable gives every extension: the `beforeTool`, `afterTool`
+and `afterTools` hooks, and a conversation's own `fork()`. Nothing of Pi Durable
+is patched or wrapped. It needs Node 22.19 or newer, as Pi Durable does.
+
+| | The watcher | The Pi Durable extension |
+| --- | --- | --- |
+| A checkpoint is taken | when the files have been quiet for a second | when a tool call ends, and when a round of tool calls ends |
+| A change is credited to | the last prompt | the agent whose tool call just ended |
+| Agents in one checkout | one recording | any number; when two had a tool running at once, the event says the credit is shared (`sharedWith`) |
+| A checkpoint holds | a patch and copies of untracked files | one git tree, in a store of GhostFrame's own (`~/.ghostframe/trees.git`) |
+| Fork | restores over the checkout and stops the recording | writes a new workspace; the checkout and its recording are not touched |
+
+A round checkpoint keeps the conversation entry it was taken at, so the
+conversation and its files can be forked together, as often as you like:
+
+```ts
+const left = await forkConversationAt(conversation, { runId, checkpointId }, context)
+const right = await forkConversationAt(conversation, { runId, checkpointId }, context, {
+  agent: { model: { provider: 'openai', modelId: 'another-model' } },
+})
+// left.conversation and right.conversation each continue in a workspace of their own:
+// left.workspacePath, right.workspacePath (under ~/.ghostframe/workspaces by default).
+```
+
+What a tree checkpoint leaves out: files git ignores (so a fork has no
+`node_modules` until it installs them), and untracked files over 10 MiB, which
+the checkpoint names in `tree.skipped`. Nothing is pruned: a checkpoint is kept
+until its run is deleted.
+
+A tree checkpoint is never restored over the checkout, since agents may be at work
+there: the timeline's Restore answers with a refusal, and Fork writes a new
+workspace. Exporting a `.ghost` trace of such a run keeps its events and diffs but
+not yet its trees.
+
+The tree store follows the approach of
+[Pi Rewind](https://github.com/arpagon/pi-rewind) (MIT): a private index,
+`write-tree`, `commit-tree` and `update-ref`, so a checkpoint never touches a
+branch, the index or the stash.
+
 ## Recording your agent's test runs
 
 Wrap any command so its result lands on the timeline automatically:
