@@ -1,6 +1,6 @@
 {
   "name": "ghostframe-core",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "GhostFrame's internals: tree checkpoints, places and the recorder of Pi Durable agents. No page, no daemon, no dependencies.",
   "license": "MIT",
   "type": "module",

@@ -151,7 +151,10 @@ const right = await forkConversationAt(conversation, { runId, checkpointId }, co
 A host that shows the history in its own app and keeps the records in its own
 storage takes `ghostframe-core` (`core/`, see its README): the tree store, the
 places and the recorder, with no page, no daemon and no dependencies. The daemon
-here is the same core with a ledger of JSON files.
+here is the same core with a ledger of JSON files. The core can also put a tree
+checkpoint back over its checkout (`PiRecorder.rewind`): the checkout as it was
+is kept first, so a rewind loses nothing and can be undone. The daemon's page
+does not offer that yet.
 
 ### A checkout in a container
 

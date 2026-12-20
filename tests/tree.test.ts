@@ -2,7 +2,7 @@ import fs from 'node:fs/promises'
 import fsSync from 'node:fs'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { MAX_UNTRACKED_FILE_BYTES, refProblem, TreeStore } from '../server/tree/index.js'
+import { MAX_UNTRACKED_FILE_BYTES, refProblem, REWOUND_REFS, TreeStore } from '../server/tree/index.js'
 import { localPlace } from '../server/tree/place.js'
 import { cleanup, git, makeTempDir, makeTempRepo } from './helpers/tmpRepo.js'
 
@@ -114,6 +114,90 @@ describe('tree checkpoints', () => {
     await store.materialise(cp, other, { source: repo, branch: 'ghostframe/fork_two' })
     await fs.writeFile(path.join(dest, 'src.txt'), 'fork one went left\n')
     expect(await fs.readFile(path.join(other, 'src.txt'), 'utf8')).toBe('the state to fork\n')
+  })
+
+  it('puts a checkpoint back over the workspace: files, untracked files and the branch, and can be undone', async () => {
+    const work = await makeTempRepo('restore')
+    const trees = new TreeStore(path.join(home, 'restore.git'), localPlace)
+    await fs.writeFile(path.join(work, '.gitignore'), 'ignored/\n')
+    await fs.mkdir(path.join(work, 'ignored'))
+    await fs.writeFile(path.join(work, 'ignored', 'cache.txt'), 'not in any checkpoint\n')
+    await fs.writeFile(path.join(work, 'src.txt'), 'the state to come back to\n')
+    await fs.writeFile(path.join(work, 'draft.txt'), 'untracked then\n')
+    const then = await trees.capture(work, { name: 'run_r/cp_1', message: 'then' })
+
+    // Since then: a commit, a file removed, one added, one edited, and an ignored file changed.
+    await fs.writeFile(path.join(work, 'src.txt'), 'committed later\n')
+    await git(work, ['add', 'src.txt', '.gitignore'])
+    await git(work, ['commit', '-q', '-m', 'later'])
+    const later = (await git(work, ['rev-parse', 'HEAD'])).trim()
+    await fs.rm(path.join(work, 'draft.txt'))
+    await fs.writeFile(path.join(work, 'added.txt'), 'made after\n')
+    await fs.writeFile(path.join(work, 'README.md'), '# edited after\n')
+    await fs.writeFile(path.join(work, 'ignored', 'cache.txt'), 'changed after\n')
+
+    const safety = await trees.capture(work, { name: 'run_r/cp_2', message: 'safety', parent: then.commit })
+    expect(await trees.restore(then, work, { safety })).toEqual({ head: 'moved' })
+
+    expect(await fs.readFile(path.join(work, 'src.txt'), 'utf8')).toBe('the state to come back to\n')
+    expect(await fs.readFile(path.join(work, 'draft.txt'), 'utf8')).toBe('untracked then\n')
+    expect(await fs.readFile(path.join(work, 'README.md'), 'utf8')).toBe('# fixture\n')
+    expect(fsSync.existsSync(path.join(work, 'added.txt'))).toBe(false)
+    // What git ignores is in no checkpoint, and is left as it is.
+    expect(await fs.readFile(path.join(work, 'ignored', 'cache.txt'), 'utf8')).toBe('changed after\n')
+    // The branch is where it was, and the checkpoint's work is uncommitted work again.
+    expect((await git(work, ['rev-parse', 'HEAD'])).trim()).toBe(then.head)
+    expect((await git(work, ['rev-parse', '--abbrev-ref', 'HEAD'])).trim()).toBe('main')
+    const status = await git(work, ['status', '--porcelain=v1', '--untracked-files=all'])
+    expect(status).toContain(' M src.txt')
+    expect(status).toContain('?? draft.txt')
+    // The commit made since is still reachable, by a ref of its own.
+    expect((await git(work, ['rev-parse', `${REWOUND_REFS}/${later}`])).trim()).toBe(later)
+    // The files are exactly the checkpoint's.
+    expect((await trees.capture(work, { name: 'run_r/cp_3', message: 'after', parent: safety.commit })).tree).toBe(then.tree)
+
+    // Putting the safety checkpoint back undoes the rewind, commit and all.
+    const again = await trees.capture(work, { name: 'run_r/cp_4', message: 'safety 2' })
+    expect(await trees.restore(safety, work, { safety: again })).toEqual({ head: 'moved' })
+    expect((await git(work, ['rev-parse', 'HEAD'])).trim()).toBe(later)
+    expect(await fs.readFile(path.join(work, 'added.txt'), 'utf8')).toBe('made after\n')
+    expect(await fs.readFile(path.join(work, 'README.md'), 'utf8')).toBe('# edited after\n')
+    expect(fsSync.existsSync(path.join(work, 'draft.txt'))).toBe(false)
+    expect((await trees.capture(work, { name: 'run_r/cp_5', message: 'undone' })).tree).toBe(safety.tree)
+    await cleanup(work)
+  })
+
+  it('puts nothing back over files no checkpoint holds', async () => {
+    const work = await makeTempRepo('restore-guard')
+    const trees = new TreeStore(path.join(home, 'restore-guard.git'), localPlace)
+    const then = await trees.capture(work, { name: 'run_g/cp_1', message: 'then' })
+    await fs.writeFile(path.join(work, 'src.txt'), 'kept by the safety checkpoint\n')
+    const safety = await trees.capture(work, { name: 'run_g/cp_2', message: 'safety' })
+    // A file written after the safety checkpoint is in no checkpoint: the restore is refused and it stays.
+    await fs.writeFile(path.join(work, 'src.txt'), 'written since\n')
+    await expect(trees.restore(then, work, { safety })).rejects.toThrow(/changed after the safety checkpoint/)
+    expect(await fs.readFile(path.join(work, 'src.txt'), 'utf8')).toBe('written since\n')
+
+    // A checkpoint on another branch: the workspace is put on that branch, and the one it was on stays where it was.
+    await git(work, ['checkout', '-q', '-b', 'other'])
+    await fs.writeFile(path.join(work, 'on-other.txt'), 'x\n')
+    await git(work, ['add', '.'])
+    await git(work, ['commit', '-q', '-m', 'on other'])
+    const other = (await git(work, ['rev-parse', 'HEAD'])).trim()
+    const fresh = await trees.capture(work, { name: 'run_g/cp_3', message: 'safety' })
+    expect(await trees.restore(then, work, { safety: fresh })).toEqual({ head: 'moved' })
+    expect((await git(work, ['rev-parse', '--abbrev-ref', 'HEAD'])).trim()).toBe('main')
+    expect((await git(work, ['rev-parse', 'HEAD'])).trim()).toBe(then.head)
+    expect((await git(work, ['rev-parse', 'other'])).trim()).toBe(other)
+    expect(fsSync.existsSync(path.join(work, 'on-other.txt'))).toBe(false)
+
+    // A checkpoint whose commit is not in the workspace: the files are back and the branch is left.
+    const safety3 = await trees.capture(work, { name: 'run_g/cp_4', message: 'safety' })
+    const gone = { ...fresh, head: 'f'.repeat(40) }
+    expect(await trees.restore(gone, work, { safety: safety3 })).toEqual({ head: 'left' })
+    expect((await git(work, ['rev-parse', 'HEAD'])).trim()).toBe(then.head)
+    expect(await fs.readFile(path.join(work, 'on-other.txt'), 'utf8')).toBe('x\n')
+    await cleanup(work)
   })
 
   it('refuses to write over a folder that holds files', async () => {

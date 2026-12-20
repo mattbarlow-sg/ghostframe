@@ -12,6 +12,7 @@ export type {
   EventType,
   FileChange,
   ForkResult,
+  RewindResult,
   Run,
   RunEvent,
   RunStatus,
