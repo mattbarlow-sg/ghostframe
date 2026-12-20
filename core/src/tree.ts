@@ -14,6 +14,9 @@
  *    person removes it.
  *  - A checkpoint can be written out into a new, independent workspace, so a
  *    fork never overwrites the files it was forked from.
+ *  - A checkpoint can be put back over the workspace it was taken in
+ *    (`restore`), but only over files a checkpoint already holds, so a rewind
+ *    loses nothing and can itself be rewound.
  *  - git runs in a `Place`: this machine, or the container a checkout is in.
  */
 import { createHash } from 'node:crypto'
@@ -27,6 +30,18 @@ export const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
 export const MAX_UNTRACKED_FILE_BYTES = 10 * 1024 * 1024
 
 export type { TreeRef }
+
+/** What became of the workspace's branch when a checkpoint was put back. */
+export type RestoredHead =
+  /** It was at the checkpoint's commit already. */
+  | 'same'
+  /** It was moved back to the checkpoint's commit. */
+  | 'moved'
+  /** The checkpoint's commit or branch is not in the workspace any more: the files are back, the branch is where it was. */
+  | 'left'
+
+/** Where a restore keeps the commit a branch was moved away from, in the workspace's own repository. */
+export const REWOUND_REFS = 'refs/ghostframe/rewound'
 
 export interface TreeChange {
   path: string
@@ -99,6 +114,23 @@ export class TreeStore {
       throw new Error(`${workspace} is not a git working directory, so it cannot be checkpointed. Run "git init" there first.`)
     }
 
+    const { head, branch, tree, skipped } = await this.indexed(workspace)
+
+    const parents = opts.parent ? ['-p', opts.parent] : []
+    const commit = (
+      await this.store(['commit-tree', '--no-gpg-sign', ...parents, '-m', opts.message, tree], { env: IDENTITY })
+    ).stdout.trim()
+    const ref = `refs/ghostframe/${opts.name}`
+    await this.store(['update-ref', ref, commit])
+
+    return { commit, tree, head, branch, ref, ...(skipped.length > 0 ? { skipped } : {}) }
+  }
+
+  /**
+   * Brings the private index of a workspace up to its files and writes them as
+   * a tree in the store. The workspace's own repository is only read.
+   */
+  private async indexed(workspace: string): Promise<{ head: string; branch: string; tree: string; skipped: string[] }> {
     const [headOut, branchOut, othersOut] = await Promise.all([
       this.place.git(['rev-parse', '--verify', '-q', 'HEAD'], { cwd: workspace, allowFailure: true }),
       this.place.git(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: workspace, allowFailure: true }),
@@ -115,9 +147,8 @@ export class TreeStore {
 
     // The private index and the store's objects: `git add` hashes what changed
     // since the last capture and writes it to the store, nowhere else.
-    const indexFile = this.indexFile(workspace)
     await this.place.mkdir(`${this.dir}/ghostframe-index`)
-    const env = { GIT_INDEX_FILE: indexFile, GIT_OBJECT_DIRECTORY: `${this.dir}/objects` }
+    const env = this.privately(workspace)
     const excludes = skipped.map((rel) => `:(exclude,literal)${rel}`)
     await this.place.git(['add', '--all', '--', '.', ...excludes], { cwd: workspace, env })
     if (skipped.length > 0) {
@@ -128,15 +159,12 @@ export class TreeStore {
       })
     }
     const tree = (await this.place.git(['write-tree'], { cwd: workspace, env })).stdout.trim()
+    return { head, branch, tree, skipped }
+  }
 
-    const parents = opts.parent ? ['-p', opts.parent] : []
-    const commit = (
-      await this.store(['commit-tree', '--no-gpg-sign', ...parents, '-m', opts.message, tree], { env: IDENTITY })
-    ).stdout.trim()
-    const ref = `refs/ghostframe/${opts.name}`
-    await this.store(['update-ref', ref, commit])
-
-    return { commit, tree, head, branch, ref, ...(skipped.length > 0 ? { skipped } : {}) }
+  /** What makes a git command in a workspace use its private index and the store's objects. */
+  private privately(workspace: string): Record<string, string> {
+    return { GIT_INDEX_FILE: this.indexFile(workspace), GIT_OBJECT_DIRECTORY: `${this.dir}/objects` }
   }
 
   /** What changed between two trees, as paths. */
@@ -224,5 +252,80 @@ export class TreeStore {
     // modified and untracked files, as it did where it was captured.
     if (history) await this.place.git(['reset', '-q'], { cwd: dest })
     return { path: dest, history }
+  }
+
+  /**
+   * Puts a checkpoint back over the workspace it was taken in: its files, and
+   * its branch at the commit it was on then, with the checkpoint's work as
+   * uncommitted work, as `materialise` leaves a fork.
+   *
+   * Nothing is lost by it. `safety` is a checkpoint the caller took just
+   * before, and the restore is refused unless the workspace's files are still
+   * exactly that checkpoint's: every file it overwrites or removes is in the
+   * store. A branch that is moved back leaves the commit it was at under
+   * `refs/ghostframe/rewound/<commit>` in the workspace's repository, so the
+   * commits made since stay reachable and the safety checkpoint can be put
+   * back in turn.
+   *
+   * Files git ignores are not in a checkpoint and are left as they are. An
+   * untracked file too large for a checkpoint is left too, and the restore is
+   * refused when the checkpoint would write over one.
+   */
+  restore(tree: TreeRef, workspace: string, opts: { safety: TreeRef }): Promise<{ head: RestoredHead }> {
+    const before = this.lines.get(workspace) ?? Promise.resolve()
+    const next = before.catch(() => undefined).then(() => this.restoreNow(tree, workspace, opts.safety))
+    this.lines.set(workspace, next)
+    return next
+  }
+
+  private async restoreNow(tree: TreeRef, workspace: string, safety: TreeRef): Promise<{ head: RestoredHead }> {
+    for (const each of [tree, safety]) {
+      if (!(await this.has(each.commit))) {
+        throw new Error(`The checkpoint's files (${each.commit.slice(0, 7)}) are not in the store at ${this.dir}, so nothing was put back.`)
+      }
+    }
+    const now = await this.indexed(workspace)
+    if (now.tree !== safety.tree) {
+      throw new Error(`The files of ${workspace} changed after the safety checkpoint was taken, so nothing was put back. Take a new one and ask again.`)
+    }
+    const env = this.privately(workspace)
+    if (now.skipped.length > 0) {
+      const inTree = await this.store(['ls-tree', '-r', '-z', '--name-only', tree.tree])
+      const held = new Set(inTree.stdout.split('\0').filter(Boolean))
+      const lost = now.skipped.filter((rel) => held.has(rel))
+      if (lost.length > 0) {
+        throw new Error(`${lost.join(', ')} ${lost.length === 1 ? 'is' : 'are'} too large to be kept in a checkpoint, and putting this one back would write over ${lost.length === 1 ? 'it' : 'them'}. Nothing was put back. Move ${lost.length === 1 ? 'it' : 'them'} away and ask again.`)
+      }
+    }
+
+    // The private index holds the workspace's files as they are, so git writes
+    // only what differs and removes what the checkpoint does not have.
+    await this.place.git(['read-tree', '--reset', '-u', tree.tree], { cwd: workspace, env })
+
+    // The workspace's own repository: HEAD and the branch as they were, and the
+    // index at HEAD, so the checkpoint's work shows as modified and untracked.
+    let head: RestoredHead = 'same'
+    const sameBranch = tree.branch === now.branch
+    if (tree.head && (tree.head !== now.head || !sameBranch)) {
+      const there = /^[0-9a-f]{40,64}$/.test(tree.head) &&
+        (await this.place.git(['cat-file', '-e', `${tree.head}^{commit}`], { cwd: workspace, allowFailure: true })).exitCode === 0
+      const named = tree.branch === 'HEAD' || refProblem(tree.branch) === null
+      if (!there || !named) {
+        head = 'left'
+      } else {
+        if (now.head && now.head !== tree.head) {
+          await this.place.git(['update-ref', `${REWOUND_REFS}/${now.head}`, now.head], { cwd: workspace })
+        }
+        if (!sameBranch) {
+          // Onto the branch the checkpoint was taken on, or off every branch, without touching a file.
+          if (tree.branch === 'HEAD') await this.place.git(['update-ref', '--no-deref', 'HEAD', tree.head], { cwd: workspace })
+          else await this.place.git(['symbolic-ref', 'HEAD', `refs/heads/${tree.branch}`], { cwd: workspace })
+        }
+        await this.place.git(['reset', '-q', tree.head], { cwd: workspace })
+        head = 'moved'
+      }
+    }
+    if (head !== 'moved' && now.head) await this.place.git(['reset', '-q'], { cwd: workspace })
+    return { head }
   }
 }

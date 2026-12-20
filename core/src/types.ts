@@ -110,6 +110,8 @@ export interface RunEvent {
   restoredFromCheckpointId?: string
   /** restore events: the safety backup taken before the rollback. */
   safetyCheckpointId?: string
+  /** restore events of a tree checkpoint: what became of the branch (`RewindResult.head`). */
+  restoredHead?: 'same' | 'moved' | 'left'
 
   // --- coding-agent attribution ------------------------------------------
   /** prompt events: what the human actually asked for. */
@@ -189,3 +191,22 @@ export interface ForkResult {
   forkEntryId?: string
 }
 
+/** What putting a tree checkpoint back over its checkout did (`PiRecorder.rewind`). */
+export interface RewindResult {
+  /** The run that records the checkout now: the restore is an event of it. */
+  run: Run
+  /** The checkpoint that was put back. */
+  fromCheckpointId: string
+  /** The checkout as it was just before: putting this one back undoes the rewind. */
+  safetyCheckpointId: string
+  /** The checkout as it is now, after the rewind: what the next tool call is compared with. */
+  checkpointId: string
+  /**
+   * What became of the branch: `same` when it was at the checkpoint's commit,
+   * `moved` when it was moved back to it, `left` when that commit or branch is
+   * not in the checkout any more, so the files are back and the branch is not.
+   */
+  head: 'same' | 'moved' | 'left'
+  /** What the rewind changed in the checkout: the reverse of what it undid. */
+  event: RunEvent
+}

@@ -15,7 +15,7 @@
 import { createHash } from 'node:crypto'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import type { Checkpoint, ConversationPoint, ForkResult, Run, RunEvent, TreeRef } from './types.js'
+import type { Checkpoint, ConversationPoint, ForkResult, RewindResult, Run, RunEvent, TreeRef } from './types.js'
 import { TreeStore } from './tree.js'
 import { LOCAL, type Place } from './place.js'
 import { extractHosts, flagSensitive } from './sensitive.js'
@@ -478,6 +478,124 @@ export class PiRecorder {
   }
 
   /**
+   * Puts a tree checkpoint back over the checkout it was taken in: its files
+   * and its branch, as they were (`TreeStore.restore`). The checkout as it was
+   * just before is kept as a safety checkpoint first, so nothing is lost and
+   * the rewind can be undone by rewinding to that one. The recording goes on:
+   * the rewind is a `restore` event with what it changed, and the next tool
+   * call is compared with the checkout as the rewind left it.
+   *
+   * Refused while a tool runs in the checkout: its work would be written over
+   * under it. Unlike a tool call, a rewind is not recorded once by an id: a
+   * person asks for it, and asking twice rewinds twice.
+   */
+  async rewind(runId: string, checkpointId: string, opts: { place?: Place } = {}): Promise<RewindResult> {
+    const [run, checkpoint] = await Promise.all([
+      this.ledger.loadRun(runId),
+      this.ledger.loadCheckpoint(runId, checkpointId),
+    ])
+    if (!run || !checkpoint) throw new Error(`There is no checkpoint ${checkpointId} in run ${runId}.`)
+    const target = checkpoint.tree
+    if (!target) {
+      throw new Error(`Checkpoint ${checkpointId} is a patch, not a tree, so this recorder cannot put it back.`)
+    }
+    if (opts.place && opts.place.id !== (run.place ?? LOCAL)) {
+      throw new Error(
+        `Run ${run.id} was recorded in the place "${run.place ?? LOCAL}", not "${opts.place.id}". Give the place it was recorded in.`,
+      )
+    }
+    const place = opts.place ?? this.places.get(run.place ?? LOCAL)
+    if (!place) {
+      throw new Error(
+        `Run ${run.id} was recorded in the place "${run.place}", which this process cannot reach. Rewind it from the process that records it.`,
+      )
+    }
+    const at = await this.rootOf({ workspace: run.repoPath, place })
+    return this.inLine(at.key, async () => {
+      // The run that records the checkout now: the one the checkpoint is of, or a later one of the same checkout.
+      const recording = await this.recording(at)
+      const { trees, root } = recording
+      if (recording.inflight.size > 0) {
+        const busy = [...new Set([...recording.inflight.values()].map((each) => each.agent))].sort()
+        throw new Error(`${busy.join(', ')} ${busy.length === 1 ? 'has' : 'have'} a tool running in ${root}. Nothing was put back. Rewind when it has ended.`)
+      }
+      const now = recording.run
+
+      const safetyId = newId('cp')
+      const safetyEvent = newId('evt')
+      const safety = await trees.capture(root, {
+        name: `${now.id}/${safetyId}`,
+        message: `ghostframe before rewind to ${checkpoint.id}`,
+        parent: recording.last.commit,
+      })
+      // Kept before a file is touched: what the rewind undoes can always be found again.
+      await this.ledger.saveCheckpoint({
+        id: safetyId,
+        runId: now.id,
+        eventId: safetyEvent,
+        timestamp: Date.now(),
+        gitHead: safety.head,
+        branch: safety.branch,
+        trackedPatch: '',
+        untrackedFiles: [],
+        safety: true,
+        label: `Before rewinding to ${checkpoint.id}`,
+        tree: safety,
+      })
+      recording.written.add(safetyId)
+      recording.last = safety
+
+      const { head } = await trees.restore(target, root, { safety })
+
+      const id = newId('cp')
+      const eventId = newId('evt')
+      const after = await trees.capture(root, {
+        name: `${now.id}/${id}`,
+        message: `ghostframe rewind to ${checkpoint.id}`,
+        parent: safety.commit,
+      })
+      const [changes, diff] = await Promise.all([
+        trees.changes(safety.tree, after.tree),
+        this.keepDiffs ? trees.diff(safety.tree, after.tree) : '',
+      ])
+      const timestamp = Date.now()
+      await this.ledger.saveCheckpoint({
+        id,
+        runId: now.id,
+        eventId,
+        timestamp,
+        gitHead: after.head,
+        branch: after.branch,
+        trackedPatch: '',
+        untrackedFiles: [],
+        label: `Rewound to ${checkpoint.id}`,
+        tree: after,
+      })
+      recording.written.add(id)
+      recording.last = after
+
+      const files = changes.map((change) => change.path)
+      const event: RunEvent = {
+        id: eventId,
+        runId: now.id,
+        type: 'restore',
+        timestamp,
+        label: `Rewound to ${checkpoint.label ?? checkpoint.id}`,
+        message: `The checkout was put back as checkpoint ${checkpoint.id} holds it.`,
+        ...(files.length > 0 ? { files, changes, ...(this.keepDiffs ? { diff } : {}) } : {}),
+        checkpointId: id,
+        restoredFromCheckpointId: checkpoint.id,
+        safetyCheckpointId: safetyId,
+        restoredHead: head,
+        gitHead: after.head,
+        branch: after.branch,
+      }
+      await this.emit(now.id, event)
+      return { run: now, fromCheckpointId: checkpoint.id, safetyCheckpointId: safetyId, checkpointId: id, head, event }
+    })
+  }
+
+  /**
    * Writes a tree checkpoint out as a new workspace and begins a run that
    * records it, tied to the run it came from. The checkout the checkpoint was
    * taken in is not touched, and its recording goes on.
@@ -485,7 +603,7 @@ export class PiRecorder {
   async fork(
     runId: string,
     checkpointId: string,
-    opts: { dest?: string; title?: string; place?: Place } = {},
+    opts: { dest?: string; title?: string; place?: Place; /** The new workspace's branch. Default `ghostframe/<an id>`. */ branch?: string } = {},
   ): Promise<ForkResult> {
     const [run, checkpoint] = await Promise.all([
       this.ledger.loadRun(runId),
@@ -513,7 +631,7 @@ export class PiRecorder {
         : (opts.dest ?? `${place.workspaces}/${name}`)
     const made = await this.trees(place).materialise(checkpoint.tree, dest, {
       source: run.repoPath,
-      branch: `ghostframe/${name}`,
+      branch: opts.branch ?? `ghostframe/${name}`,
     })
     const forked = await this.open(
       { workspace: made.path, place },
